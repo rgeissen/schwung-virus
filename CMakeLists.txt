@@ -104,3 +104,9 @@ target_include_directories(bench_mq PRIVATE ${GEARMULATOR_SOURCE})
 target_compile_definitions(bench_mq PRIVATE BENCH_MQ=1)
 target_link_libraries(bench_mq PRIVATE mqLib synthLib baseLib)
 target_link_options(bench_mq PRIVATE -static-libstdc++ -static-libgcc)
+
+# ---- osirus_scan: where Filter 1's cutoff is in the DSP's memory, per firmware
+# (research for live_mod, src/dsp/virus_livemod.h; never shipped, not built by default)
+add_executable(osirus_scan EXCLUDE_FROM_ALL src/tools/osirus_scan.cpp)
+target_include_directories(osirus_scan PRIVATE ${GEARMULATOR_SOURCE})
+target_link_libraries(osirus_scan PRIVATE virusLib synthLib baseLib)

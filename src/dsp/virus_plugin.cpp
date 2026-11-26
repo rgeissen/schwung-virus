@@ -44,6 +44,9 @@
 #include <vector>
 #include <string>
 #include <atomic>
+#include <thread>
+#include <map>
+#include <memory>
 
 /* Gearmulator headers */
 #include "virusLib/device.h"
@@ -58,6 +61,9 @@
 #include "synthLib/audioTypes.h"
 #include "synthLib/midiTypes.h"
 #include "program_selection.h"
+#include "dsp56kEmu/dsp.h"
+#include "dsp56kEmu/dspthread.h"
+#include "virus_livemod.h"
 
 /* Plugin API v2 (inline definitions to avoid path issues) */
 extern "C" {
@@ -716,6 +722,15 @@ struct virus_shm_t {
      * User banks can hold fewer than the global preset_count; the UI/clamps use
      * this so you can't select a nonexistent preset (which silently failed). */
     volatile int cur_bank_preset_count;
+
+    /* Modulation, live (Pung's live_mod, virus_livemod.h), the child's: Filter
+     * 1's cutoff of the newest sounding voice in knob units x 1000, its raw
+     * value (A, B), when it was published (CLOCK_MONOTONIC us), and whether
+     * this firmware has it (1 yes, -1 no, 0 not yet) */
+    volatile int live_knob_milli;
+    volatile int live_raw;
+    volatile int64_t live_at_us;
+    volatile int live_state;
 };
 
 /* =====================================================================
@@ -927,6 +942,12 @@ struct virus_instance_t {
      * The Virus only has mono aftertouch (ChanPres), so we convert
      * poly aftertouch by taking the max pressure across active notes. */
     uint8_t note_pressure[128];
+
+    /* Modulation, live: the keys held (any channel) and when the last was let
+     * go, for live_mod's "a key held or let go less than 3 s ago" */
+    uint8_t live_held[128];
+    int live_held_count;
+    int64_t live_released_us;
 
     /* The transposed note actually emitted at note-on, indexed by the ORIGINAL
      * (untransposed) note number; -1 = not held. Note-off replays this exact value
@@ -1205,6 +1226,175 @@ static void child_handle_single_io(virus_shm_t *shm,
     }
 }
 
+/* ---- Modulation, live (Pung's live_mod; virus_livemod.h) -----------------
+ *
+ * The child's own thread, at ordinary priority, every 10 ms (Virus A, B, C):
+ * the store of Filter 1's cutoff hooked (a stub that copies each voice's
+ * value into a ring, put in between two of the DSP thread's batches and again
+ * whenever the program has been loaded anew), the ring read, and the newest
+ * sounding voice's cutoff published. Another firmware than the measured one:
+ * nothing (said once in the log), the sound untouched. */
+
+/* DspSingle keeps its DSP thread private in this gearmulator: the standard
+ * explicit-instantiation idiom reads the member (for its lock) without a
+ * change to the library */
+template <typename Tag, typename Tag::type M> struct vlive_rob { friend typename Tag::type vlive_robbed(Tag) { return M; } };
+struct vlive_thread_tag {
+    typedef std::unique_ptr<dsp56k::DSPThread> virusLib::DspSingle::*type;
+    friend type vlive_robbed(vlive_thread_tag);
+};
+template struct vlive_rob<vlive_thread_tag, &virusLib::DspSingle::m_dspThread>;
+static dsp56k::DSPThread *vlive_dsp_thread(virusLib::DspSingle *d) { return (d->*vlive_robbed(vlive_thread_tag())).get(); }
+
+static std::atomic<int64_t> g_live_note_at{0};  /* when the last note began (child, us) */
+static std::atomic<bool> g_live_quit{false};
+static std::thread g_live_thread;
+static void child_live_note() { g_live_note_at.store(now_us(), std::memory_order_relaxed); }
+
+/* a voice (A, B), by its record: how often its cutoff was worked out in the
+ * last ten ticks (a sounding voice hundreds of times a second, a silent one a
+ * few dozen), its value now and when the last note began */
+struct vlive_voice {
+    int32_t value = 0, before = 0;
+    uint8_t cnt[10] = {};
+    int sum = 0;
+    bool active = false, wasActive = false;
+    int64_t since = 0;
+};
+
+static uint32_t vlive_p(virusLib::DspSingle *d, uint32_t a) { return d->getMemory().get(dsp56k::MemArea_P, a) & 0xffffff; }
+static uint32_t vlive_y(virusLib::DspSingle *d, uint32_t a) { return d->getMemory().get(dsp56k::MemArea_Y, a) & 0xffffff; }
+static uint32_t vlive_x(virusLib::DspSingle *d, uint32_t a) { return d->getMemory().get(dsp56k::MemArea_X, a) & 0xffffff; }
+
+/* A, B: the hook in, under the DSP thread's lock between two batches; true
+ * when in, false when the store is not the measured one (or no chance in 2 s) */
+static bool vlive_patch(virusLib::DspSingle *ds, const vlive::HookModel &h, const uint32_t *code, bool *known) {
+    dsp56k::DSPThread *th = vlive_dsp_thread(ds);
+    if (!th) return false;
+    dsp56k::DSP &d = ds->getDSP();
+    std::mutex &mu = th->mutex();
+    const int64_t until = now_us() + 2000000;
+    while (now_us() < until && !g_live_quit.load(std::memory_order_relaxed)) {
+        if (!mu.try_lock()) { std::this_thread::yield(); continue; } /* (it lets go only between batches, briefly) */
+        const uint32_t a = vlive_p(ds, h.site), b = vlive_p(ds, h.site + 1), pc = d.getPC().toWord();
+        *known = (a == vlive::ORIG0 && b == h.addr) || (a == vlive::JSR[0] && b == vlive::JSR[1]);
+        const bool clear = pc != h.site + 1 && (pc < vlive::STUB || pc >= vlive::STUB + vlive::STUB_LEN);
+        bool done = false;
+        if (*known && clear) {
+            d.memWrite(dsp56k::MemArea_Y, vlive::PTR, vlive::RING);
+            for (uint32_t i = 0; i < vlive::WORDS; i++) d.memWrite(dsp56k::MemArea_Y, vlive::RING + i, 0);
+            for (uint32_t i = 0; i < vlive::STUB_LEN; i++) d.memWriteP(vlive::STUB + i, code[i]);
+            d.memWriteP(h.site + 1, vlive::JSR[1]);
+            d.memWriteP(h.site, vlive::JSR[0]);
+            done = true;
+        }
+        mu.unlock();
+        if (done) return true;
+        if (!*known) return false;
+        usleep(50); /* (the PC was in the way) */
+    }
+    return false;
+}
+
+static void child_live(virus_shm_t *shm, virusLib::DspSingle *ds, int model) {
+    sched_param sp{};
+    pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp); /* ordinary priority: never the audio's */
+    shm->live_state = 0;
+    if (model != vlive::MODEL_A && model != vlive::MODEL_B && model != vlive::MODEL_C) { shm->live_state = -1; return; }
+    const vlive::HookModel &h = vlive::HOOK[model];
+    uint32_t code[vlive::STUB_LEN];
+    vlive::stub(code, h.addr);
+    std::map<uint32_t, vlive_voice> voices; /* by record */
+    uint32_t newest = 0, rd = 0;
+    int64_t judgeAt = 0, checkAt = 0, lastNote = 0;
+    int tick = 0;
+    bool hooked = false, said = false;
+    while (!g_live_quit.load(std::memory_order_relaxed)) {
+        const int64_t now = now_us();
+        /* once a second: the hook still in (the program loaded anew puts the store back) */
+        if (now - checkAt >= 1000000) {
+            checkAt = now;
+            const uint32_t a = vlive_p(ds, h.site), b = vlive_p(ds, h.site + 1), p = vlive_y(ds, vlive::PTR);
+            bool stubIn = true;
+            for (uint32_t i = 0; i < vlive::STUB_LEN && stubIn; i++) stubIn = vlive_p(ds, vlive::STUB + i) == code[i];
+            const bool ours = a == vlive::JSR[0] && b == vlive::JSR[1] && stubIn && p >= vlive::RING && p < vlive::RING + vlive::WORDS && !(p & 1);
+            if (!ours) {
+                hooked = false, rd = 0, voices.clear();
+                bool known = false;
+                if (vlive_patch(ds, h, code, &known)) {
+                    hooked = true;
+                    vlog("[child] live cutoff: the Virus %c's program hooked", 'A' + model);
+                } else if (!known && !said) {
+                    said = true;
+                    shm->live_state = -1;
+                    vlog("[child] live cutoff: not the program it was measured on (%06x %06x): none", a, b);
+                }
+            }
+        }
+        if (hooked) {
+            /* the ring since the last look: (value, voice) pairs */
+            std::map<uint32_t, int> n;
+            const uint32_t wr = vlive_y(ds, vlive::PTR);
+            if (wr >= vlive::RING && wr < vlive::RING + vlive::WORDS && !(wr & 1)) {
+                uint32_t dist = (wr - (rd ? rd : wr)) & (vlive::WORDS - 1);
+                if (!rd || dist > vlive::WORDS - 512) dist = std::min<uint32_t>(1024, vlive::WORDS - 512);
+                for (uint32_t at = vlive::RING + ((wr - dist - vlive::RING) & (vlive::WORDS - 1)); at != wr;
+                     at = vlive::RING + ((at + 2 - vlive::RING) & (vlive::WORDS - 1))) {
+                    const int32_t val = (int32_t)vlive_y(ds, at);
+                    const uint32_t r0 = vlive_y(ds, vlive::RING + ((at + 1 - vlive::RING) & (vlive::WORDS - 1)));
+                    if (val < 0 || val > vlive::VMAX || !vlive::is_voice(model, r0)) continue;
+                    voices[r0].value = val;
+                    n[r0]++;
+                }
+                rd = wr;
+            }
+            /* a note began: the voices as they are, to judge against in 80 ms */
+            const int64_t na = g_live_note_at.load(std::memory_order_relaxed);
+            if (na != lastNote) {
+                lastNote = na, judgeAt = na + 80000;
+                for (auto &v : voices) v.second.before = v.second.value, v.second.wasActive = v.second.active;
+            }
+            const int k = tick++ % 10;
+            vlive_voice *last = nullptr;
+            uint32_t lastId = 0;
+            for (auto &e : voices) {
+                vlive_voice &v = e.second;
+                const auto c = n.find(e.first);
+                v.sum -= v.cnt[k];
+                v.cnt[k] = (uint8_t)std::min(255, c == n.end() ? 0 : c->second);
+                v.sum += v.cnt[k];
+                const bool act = v.sum >= 10; /* more than 100 a second over the last 100 ms: it sounds */
+                if (act && !v.active) v.since = now;
+                v.active = act;
+                if (act && (!last || v.since > last->since)) last = &v, lastId = e.first;
+            }
+            /* the newest: the voice whose cutoff moved most in the 80 ms after a
+             * note began (a new voice, or one taken over); a note that moves
+             * none (an LFO moves them all alike) keeps the voice */
+            if (judgeAt && now >= judgeAt) {
+                judgeAt = 0;
+                int32_t most = 8;
+                for (auto &e : voices) {
+                    if (!e.second.active) continue;
+                    const int32_t moved = e.second.wasActive ? std::abs(e.second.value - e.second.before) : 1 << 20;
+                    if (moved > most) most = moved, newest = e.first;
+                }
+            }
+            const auto nv = voices.find(newest);
+            const vlive_voice *pick = nv != voices.end() && nv->second.active ? &nv->second : last;
+            if (pick) {
+                if (pick == last) newest = lastId;
+                shm->live_raw = pick->value;
+                shm->live_knob_milli = (int)lrintf(vlive::hook_knob(model, pick->value) * 1000.0f);
+                __sync_synchronize();
+                shm->live_at_us = now;
+                shm->live_state = 1;
+            }
+        }
+        usleep(10000);
+    }
+}
+
 static void child_process_midi_fifo(virus_shm_t *shm,
                                     virusLib::Microcontroller *mc,
                                     virusLib::ROMFile *rom,
@@ -1229,6 +1419,7 @@ static void child_process_midi_fifo(virus_shm_t *shm,
          * plugin's Controller::sendParameterChange() path. */
         /* Track CC values in shared memory */
         uint8_t status = msg[0] & 0xF0;
+        if (status == 0x90 && len >= 3 && msg[2] > 0) child_live_note(); /* live modulation */
 
         if (status == 0xB0 && len >= 3) {
             shm->cc_values[msg[1] & 0x7F] = msg[2] & 0x7F;
@@ -1749,6 +1940,13 @@ static void child_main(virus_shm_t *shm) {
              "Ready: %d banks, %d presets/bank", shm->bank_count, shm->preset_count);
     memset((void*)shm->pending_params, 0, sizeof(shm->pending_params));
     raise_emu_threads();
+    { /* live modulation: its own thread (ordinary priority), after the raise */
+        const virusLib::DeviceModel dm = rom->getModel();
+        const int lm = dm == virusLib::DeviceModel::A ? vlive::MODEL_A : dm == virusLib::DeviceModel::B ? vlive::MODEL_B
+                     : dm == virusLib::DeviceModel::C ? vlive::MODEL_C : vlive::MODEL_NONE;
+        g_live_quit.store(false);
+        g_live_thread = std::thread(child_live, shm, dsp1, lm);
+    }
     vlog("[child] READY! entering emu loop");
 
     /* === Emu loop (runs until shutdown) === */
@@ -1839,6 +2037,8 @@ static void child_main(virus_shm_t *shm) {
 
 cleanup:
     vlog("[child] shutting down");
+    g_live_quit.store(true);
+    if (g_live_thread.joinable()) g_live_thread.join();
     audio.setCallback(nullptr, 0);
     audio.terminate();
     delete mc;
@@ -2122,6 +2322,20 @@ static void v2_on_midi(void *instance, const uint8_t *msg, int len, int source) 
         uint8_t cp[2] = { (uint8_t)(0xD0 | ch), max_p };
         midi_fifo_push(inst->shm, cp, 2);
         return;
+    }
+
+    /* Modulation, live: the keys held */
+    if (status == 0x90 && len >= 3 && msg[2] > 0) {
+        if (!inst->live_held[msg[1] & 0x7F]) inst->live_held[msg[1] & 0x7F] = 1, inst->live_held_count++;
+    } else if ((status == 0x80 || status == 0x90) && len >= 3) {
+        if (inst->live_held[msg[1] & 0x7F]) {
+            inst->live_held[msg[1] & 0x7F] = 0, inst->live_held_count--;
+            inst->live_released_us = now_us();
+        }
+    } else if (status == 0xB0 && len >= 3 && (msg[1] == 123 || msg[1] == 120)) {
+        memset(inst->live_held, 0, sizeof(inst->live_held));
+        inst->live_held_count = 0;
+        inst->live_released_us = now_us();
     }
 
     /* Clear note pressure on note-off */
@@ -2849,6 +3063,20 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
         return snprintf(buf, buf_len, "%s", (const char*)shm->preset_name);
     }
     if (strcmp(key, "name") == 0) return snprintf(buf, buf_len, "Virus");
+    /* Modulation, live (Pung's live_mod; virus_livemod.h): where the newest
+     * sounding voice has Filter 1's cutoff now, in the knob's units, with the
+     * filter envelope, the LFOs, key follow and the matrix in it; {} while no
+     * key is held and none was let go in the last 3 s */
+    if (strcmp(key, "live_mod") == 0) {
+        const int64_t now = now_us();
+        if (shm->live_state != 1 || (inst->live_held_count <= 0 && now - inst->live_released_us > 3000000) ||
+            now - shm->live_at_us > 500000)
+            return snprintf(buf, buf_len, "{}");
+        float k = shm->live_knob_milli / 1000.0f;
+        /* fully open (7935) is any knob from there up: the knob itself if it is there */
+        if (shm->live_raw >= vlive::VMAX && shm->cc_values[40] > k) k = (float)shm->cc_values[40];
+        return snprintf(buf, buf_len, "{\"cutoff\":%.2f}", k);
+    }
     if (strcmp(key, "bank_index") == 0) return snprintf(buf, buf_len, "%d", shm->current_bank);
     if (strcmp(key, "bank_count") == 0) return snprintf(buf, buf_len, "%d", shm->bank_count);
     if (strcmp(key, "bank_name") == 0) return snprintf(buf, buf_len, "%s", (const char*)shm->bank_name);
